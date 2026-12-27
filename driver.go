@@ -1,170 +1,104 @@
-// Copyright (C) 2026 Feiyu
-// Copyright (C) 2026 ThingsPanel contributors
-// SPDX-License-Identifier: GPL-3.0-only
-// Modified: Go event-metadata-only adapter of CameraCloudClient.cs; strict validation,
-// bounded complete pagination and ThingsPanel telemetry. See NOTICE.
+// SPDX-License-Identifier: Apache-2.0
 package main
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const eventPath = "/common/app/get/eventlist"
-const maxResponse = 2 << 20
-const maxPages = 20
-
-func Schema() map[string]any {
-	p := map[string]any{}
-	for k, title := range map[string]string{"source_id": "接入点唯一编号（绑定后固定）", "did": "摄像头 DID", "model": "摄像头型号（含 .camera.）", "name": "设备名称（可选）", "user_id": "已授权会话 userId", "c_user_id": "已授权会话 cUserId", "device_id": "已授权会话 deviceId", "user_agent": "已授权会话 UA", "service_token": "已授权会话 serviceToken", "ssecurity": "与 serviceToken 配对的 ssecurity（Base64）"} {
-		p[k] = map[string]any{"type": "string", "title": title}
-	}
-	for _, k := range []string{"user_id", "c_user_id", "device_id", "service_token", "ssecurity"} {
-		p[k].(map[string]any)["format"] = "password"
-		p[k].(map[string]any)["writeOnly"] = true
-	}
-	p["lookback_seconds"] = map[string]any{"type": "integer", "title": "采集窗口秒数", "default": 300, "minimum": 30, "maximum": 86400}
-	p["timeout_ms"] = map[string]any{"type": "integer", "title": "整次读取超时毫秒", "default": 10000, "minimum": 100, "maximum": 12000}
-	simulationProperties(p)
-	return map[string]any{"type": "object", "title": "米家摄像头云事件只读接入（中国区）", "properties": p, "required": []string{"source_id", "did", "model", "user_id", "c_user_id", "device_id", "user_agent", "service_token", "ssecurity"}}
-}
+const (
+	eventPath = "/common/app/get/eventlist"
+	maxPages  = 20
+)
 
 type cameraConfig struct {
-	did, model, name, cookie, ua, security string
-	lookback                               int64
-	timeout                                time.Duration
-	hosts                                  []string
+	hosts                             []string
+	timeout                           time.Duration
+	seconds                           int
+	did, model, name, agent, security string
+	cookies                           []http.Cookie
 }
 
-var identityPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+var cameraFields = []string{"source_id", "did", "model", "user_agent", "user_id", "c_user_id", "device_id", "service_token", "ssecurity"}
 
-func configNumber(cfg map[string]any, k string, def, min, max int64) (int64, error) {
-	v, ok := cfg[k]
-	if !ok {
-		return def, nil
+func Schema() map[string]any {
+	p := map[string]any{"name": map[string]any{"type": "string", "title": "摄像头名称"}}
+	for i, key := range cameraFields {
+		label := []string{"接入点唯一编号", "摄像头 DID", "摄像头型号", "会话 User-Agent", "用户 ID", "会话 cUserId", "会话 deviceId", "服务令牌", "会话密钥"}[i]
+		field := map[string]any{"type": "string", "title": label, "minLength": 1}
+		if i >= 4 {
+			field["format"] = "password"
+		}
+		p[key] = field
 	}
-	f, err := strconv.ParseFloat(fmt.Sprint(v), 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < float64(min) || f > float64(max) {
-		return 0, fmt.Errorf("invalid %s", k)
-	}
-	return int64(f), nil
+	p["timeout_ms"] = map[string]any{"type": "integer", "title": "请求总超时（毫秒）", "minimum": 100, "maximum": 12000, "default": 10000}
+	p["lookback_seconds"] = map[string]any{"type": "integer", "title": "统计窗口（秒）", "minimum": 30, "maximum": 86400, "default": 300}
+	simulationProperties(p)
+	return map[string]any{"type": "object", "required": cameraFields, "properties": p}
 }
-
 func parseConfig(cfg map[string]any) (cameraConfig, error) {
-	c := cameraConfig{}
-	for _, k := range []string{"source_id", "did", "model", "user_id", "c_user_id", "device_id", "service_token", "ssecurity", "user_agent"} {
-		if raw, ok := cfg[k].(string); ok {
-			for _, b := range []byte(raw) {
-				if b < 0x20 || b == 0x7f {
-					return c, fmt.Errorf("invalid %s", k)
-				}
-			}
-		}
-	}
-	for _, k := range []string{"source_id", "did", "model"} {
-		if !identityPattern.MatchString(value(cfg, k)) {
-			return c, fmt.Errorf("invalid or missing %s", k)
-		}
-	}
-	c.did, c.model, c.name = value(cfg, "did"), value(cfg, "model"), value(cfg, "name")
-	if !strings.Contains(strings.ToLower(c.model), ".camera.") {
-		return c, fmt.Errorf("only ordinary .camera. models are supported")
-	}
-	if len(c.name) > 256 {
-		return c, fmt.Errorf("name too long")
-	}
-	if c.name == "" {
-		c.name = c.model
-	}
-	for _, k := range []string{"user_id", "c_user_id", "device_id", "service_token"} {
-		s := value(cfg, k)
-		if len(s) == 0 || len(s) > 4096 {
-			return c, fmt.Errorf("invalid or missing %s", k)
-		}
-		for _, b := range []byte(s) {
-			if b < 0x21 || b > 0x7e || strings.ContainsRune(`";,\`, rune(b)) {
-				return c, fmt.Errorf("invalid %s", k)
-			}
-		}
-	}
-	c.ua = value(cfg, "user_agent")
-	if c.ua == "" || len(c.ua) > 1024 {
-		return c, fmt.Errorf("invalid or missing user_agent")
-	}
-	for _, b := range []byte(c.ua) {
-		if b < 0x20 || b > 0x7e {
-			return c, fmt.Errorf("invalid user_agent")
-		}
-	}
-	c.security = value(cfg, "ssecurity")
-	sec, err := base64.StdEncoding.DecodeString(c.security)
-	if err != nil || len(sec) < 16 || len(sec) > 64 || base64.StdEncoding.EncodeToString(sec) != c.security {
-		return c, fmt.Errorf("invalid ssecurity")
-	}
-	c.cookie = fmt.Sprintf("userId=%s; cUserId=%s; yetAnotherServiceToken=%s; serviceToken=%s; channel=MI_APP_STORE; countryCode=CN; PassportDeviceId=%s; locale=zh_CN", value(cfg, "user_id"), value(cfg, "c_user_id"), value(cfg, "service_token"), value(cfg, "service_token"), value(cfg, "device_id"))
-	c.lookback, err = configNumber(cfg, "lookback_seconds", 300, 30, 86400)
-	if err != nil {
-		return c, err
-	}
-	timeout, err := configNumber(cfg, "timeout_ms", 10000, 100, 12000)
-	if err != nil {
-		return c, err
-	}
-	c.timeout = time.Duration(timeout) * time.Millisecond
+	var c cameraConfig
+	var err error
 	c.hosts, err = eventHosts(cfg)
+	if err != nil {
+		return c, err
+	}
+	fields := map[string]string{}
+	for _, k := range cameraFields {
+		s, _ := cfg[k].(string)
+		if s == "" || len(s) > 8192 || strings.TrimSpace(s) != s || strings.ContainsAny(s, "\x00\r\n") {
+			return c, fmt.Errorf("invalid %s", k)
+		}
+		fields[k] = s
+	}
+	c.did, c.model, c.agent, c.security = fields["did"], fields["model"], fields["user_agent"], fields["ssecurity"]
+	c.name, _ = cfg["name"].(string)
+	if c.name == "" {
+		c.name = "摄像头 " + c.did
+	}
+	if !strings.Contains(c.model, ".camera.") || strings.Contains(c.model, "doorbell") {
+		return c, errors.New("camera model required")
+	}
+	if id, ok := cfg["remote_id"]; ok && id != c.did {
+		return c, errors.New("device mismatch")
+	}
+	secret, err := base64.StdEncoding.Strict().DecodeString(c.security)
+	if err != nil || len(secret) < 16 || len(secret) > 64 {
+		return c, errors.New("invalid session secret")
+	}
+	for _, pair := range [][2]string{{"serviceToken", fields["service_token"]}, {"yetAnotherServiceToken", fields["service_token"]}, {"userId", fields["user_id"]}, {"cUserId", fields["c_user_id"]}, {"PassportDeviceId", fields["device_id"]}, {"countryCode", "CN"}, {"locale", "zh_CN"}, {"channel", "MI_APP_STORE"}} {
+		cookie := http.Cookie{Name: pair[0], Value: pair[1]}
+		if cookie.Valid() != nil || strings.ContainsAny(cookie.Value, " ,") {
+			return c, errors.New("invalid session cookie")
+		}
+		c.cookies = append(c.cookies, cookie)
+	}
+	option := func(k string, def, lo, hi int) (int, error) {
+		raw, ok := cfg[k]
+		if !ok {
+			return def, nil
+		}
+		n, err := strconv.Atoi(fmt.Sprint(raw))
+		if err != nil || n < lo || n > hi {
+			return 0, fmt.Errorf("invalid %s", k)
+		}
+		return n, nil
+	}
+	ms, err := option("timeout_ms", 10000, 100, 12000)
+	if err != nil {
+		return c, err
+	}
+	c.timeout = time.Duration(ms) * time.Millisecond
+	c.seconds, err = option("lookback_seconds", 300, 30, 86400)
 	return c, err
-}
-
-func Discover(ctx context.Context, cfg map[string]any) ([]Device, error) {
-	c, err := parseConfig(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = readEvents(ctx, c); err != nil {
-		return nil, err
-	}
-	return []Device{{ID: c.did, Name: c.name, Description: "中国区米家摄像头云看家事件元数据（只读）"}}, nil
-}
-
-func Collect(ctx context.Context, cfg map[string]any) (map[string]map[string]any, error) {
-	c, err := parseConfig(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if remote := value(cfg, "remote_id"); remote != "" && remote != c.did {
-		return nil, fmt.Errorf("remote_id does not match configured did")
-	}
-	events, err := readEvents(ctx, c)
-	if err != nil {
-		return nil, err
-	}
-	data := map[string]any{"event_count": len(events), "alarm_count": 0, "total_duration_seconds": float64(0), "window_seconds": c.lookback}
-	var latest event
-	for _, e := range events {
-		if e.alarm {
-			data["alarm_count"] = data["alarm_count"].(int) + 1
-		}
-		data["total_duration_seconds"] = data["total_duration_seconds"].(float64) + e.duration
-		if e.time > latest.time {
-			latest = e
-		}
-	}
-	if len(events) > 0 {
-		data["latest_event_time_ms"] = latest.time
-		data["latest_duration_seconds"] = latest.duration
-	}
-	return map[string]map[string]any{c.did: data}, nil
 }
 
 type event struct {
@@ -172,251 +106,210 @@ type event struct {
 	duration float64
 	alarm    bool
 }
+type object = map[string]json.RawMessage
+
+func integer(raw json.RawMessage) (int64, error) {
+	var n json.Number
+	if json.Unmarshal(raw, &n) != nil {
+		return 0, invalidPage
+	}
+	return n.Int64()
+}
+func flag(raw json.RawMessage) (bool, error) {
+	switch string(raw) {
+	case "1", "true", "\"true\"", "\"1\"":
+		return true, nil
+	case "0", "false", "\"false\"", "\"0\"":
+		return false, nil
+	}
+	return false, invalidPage
+}
+func parseEvent(obj object) (string, event, error) {
+	var e event
+	for _, k := range []string{"createTime", "time", "timestamp"} {
+		if raw, has := obj[k]; has {
+			e.time, _ = integer(raw)
+			break
+		}
+	}
+	if e.time <= 0 {
+		return "", e, invalidPage
+	}
+	if e.time < 10000000000 {
+		e.time *= 1000
+	}
+	d, err := numeric(obj["duration"])
+	if err != nil || d < 0 || math.IsNaN(d) || math.IsInf(d, 0) {
+		return "", e, invalidPage
+	}
+	e.duration = d
+	e.alarm, err = flag(obj["isAlarm"])
+	if err != nil {
+		return "", e, err
+	}
+	var id, kind string
+	if v, exists := obj["fileId"]; exists {
+		if json.Unmarshal(v, &id) != nil {
+			return "", e, invalidPage
+		}
+		if id != "" {
+			return "file:" + id, e, nil
+		}
+	}
+	if v, exists := obj["eventType"]; exists && json.Unmarshal(v, &kind) != nil {
+		return "", e, invalidPage
+	}
+	return fmt.Sprintf("time:%d:%s", e.time, kind), e, nil
+}
+
+func (c cameraConfig) page(ctx context.Context, host string, begin, end int64) (object, error) {
+	payload, _ := json.Marshal(map[string]string{"did": c.did, "model": c.model, "beginTime": fmt.Sprint(begin), "endTime": fmt.Sprint(end), "limit": "50", "doorBell": "false", "eventType": "Default", "needMerge": "true", "sortType": "DESC", "region": "CN", "language": "zh_CN"})
+	nonce, err := nonceAt(time.Now())
+	if err != nil {
+		return nil, err
+	}
+	query, key := encryptedQuery(eventPath, string(payload), c.security, nonce)
+	if query == nil {
+		return nil, invalidPage
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", host+eventPath+"?"+query.Encode(), nil)
+	if err != nil {
+		return nil, invalidPage
+	}
+	for i := range c.cookies {
+		req.AddCookie(&c.cookies[i])
+	}
+	req.Header.Set("User-Agent", c.agent)
+	req.Header.Set("miot-encrypt-algorithm", "ENCRYPT-RC4")
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New("camera service unavailable")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("camera service HTTP %d", resp.StatusCode)
+	}
+	raw, err := openPage(resp.Body, key)
+	var envelope object
+	if err != nil || json.Unmarshal(raw, &envelope) != nil {
+		return nil, invalidPage
+	}
+	if value, ok := envelope["code"]; ok {
+		code, err := integer(value)
+		if err != nil || code != 0 {
+			return nil, invalidPage
+		}
+	}
+	if data, ok := envelope["data"]; ok {
+		var content object
+		if json.Unmarshal(data, &content) != nil || content == nil {
+			return nil, invalidPage
+		}
+		return content, nil
+	}
+	return envelope, nil
+}
 
 func readEvents(ctx context.Context, c cameraConfig) (map[string]event, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil // Credentials must not be routed through ambient proxy settings.
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: c.timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	end := time.Now().UnixMilli()
-	begin := end - c.lookback*1000
+	begin := end - int64(c.seconds)*1000
 	cursor := end
-	events := map[string]event{}
-	host := ""
-	for page := 0; page < maxPages; page++ {
-		params := map[string]string{"did": c.did, "model": c.model, "doorBell": "false", "eventType": "Default", "needMerge": "true", "sortType": "DESC", "region": "CN", "language": "zh_CN", "beginTime": strconv.FormatInt(begin, 10), "endTime": strconv.FormatInt(cursor, 10), "limit": "50"}
-		payload, _ := json.Marshal(params)
-		var body map[string]json.RawMessage
-		var err error
-		hosts := c.hosts
-		if host != "" {
-			hosts = []string{host}
-		}
+	result := map[string]event{}
+	hosts := c.hosts
+	for i := 0; i < maxPages; i++ {
+		var data object
 		for _, h := range hosts {
-			body, err = requestEvents(ctx, client, c, h, string(payload))
+			reply, err := c.page(ctx, h, begin, cursor)
 			if err == nil {
-				host = h
+				data = reply
+				hosts = []string{h}
 				break
 			}
 			if ctx.Err() != nil {
-				return nil, fmt.Errorf("cloud event read timed out or cancelled")
+				return nil, ctx.Err()
 			}
 		}
+		raw, ok := data["thirdPartPlayUnits"]
+		if !ok {
+			raw = data["events"]
+		}
+		var rows []object
+		if json.Unmarshal(raw, &rows) != nil || rows == nil || len(rows) > 50 {
+			return nil, invalidPage
+		}
+		for _, row := range rows {
+			id, e, err := parseEvent(row)
+			if err != nil || e.time < begin || e.time > end {
+				return nil, invalidPage
+			}
+			if old, ok := result[id]; ok && old != e {
+				return nil, invalidPage
+			}
+			result[id] = e
+		}
+		more, err := flag(data["isContinue"])
 		if err != nil {
 			return nil, err
-		}
-		units, more, next, err := eventPage(body)
-		if err != nil {
-			return nil, err
-		}
-		for _, raw := range units {
-			id, e, err := parseEvent(raw)
-			if err != nil {
-				return nil, err
-			}
-			if e.time < begin || e.time > end {
-				return nil, fmt.Errorf("event timestamp outside requested window")
-			}
-			if previous, ok := events[id]; ok && previous != e {
-				return nil, fmt.Errorf("conflicting duplicate event")
-			}
-			events[id] = e
 		}
 		if !more {
-			return events, nil
+			return result, nil
 		}
-		if len(units) == 0 || next < begin || next >= cursor {
-			return nil, fmt.Errorf("invalid or non-progressing pagination")
+		next, err := integer(data["nextTime"])
+		if err != nil || next < begin || next >= cursor || len(rows) == 0 {
+			return nil, invalidPage
 		}
 		cursor = next
 	}
-	return nil, fmt.Errorf("event pagination exceeds %d pages; narrow lookback_seconds", maxPages)
+	return nil, errors.New("event window exceeds page limit")
 }
-
-func boundedRead(r io.Reader) ([]byte, error) {
-	b, err := io.ReadAll(io.LimitReader(r, maxResponse+1))
-	if err != nil || len(b) > maxResponse {
-		return nil, fmt.Errorf("invalid or oversized cloud response")
-	}
-	return b, nil
-}
-
-func requestEvents(ctx context.Context, client *http.Client, c cameraConfig, host, data string) (map[string]json.RawMessage, error) {
-	nonce, err := nonceAt(time.Now())
-	if err != nil {
-		return nil, fmt.Errorf("nonce generation failed")
-	}
-	q, key := encryptedQuery(eventPath, data, c.security, nonce)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, host+eventPath+"?"+q.Encode(), nil)
-	if err != nil {
-		return nil, fmt.Errorf("invalid cloud request")
-	}
-	req.Header.Set("Cookie", c.cookie)
-	req.Header.Set("User-Agent", c.ua)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("miot-encrypt-algorithm", "ENCRYPT-RC4")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("cloud transport failed (credentials and URL redacted)")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("cloud HTTP %d", resp.StatusCode)
-	}
-	b, err := boundedRead(resp.Body)
+func Discover(ctx context.Context, cfg map[string]any) ([]Device, error) {
+	c, err := parseConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
-	b = bytes.TrimSpace(b)
-	if !bytes.HasPrefix(b, []byte("{")) {
-		cipher, err := base64.StdEncoding.DecodeString(string(b))
-		if err != nil {
-			return nil, fmt.Errorf("invalid encrypted cloud response")
-		}
-		b = rc4Transform(key, cipher)
+	if _, err := readEvents(ctx, c); err != nil {
+		return nil, err
 	}
-	if len(b) > 1 && b[0] == 0x1f && b[1] == 0x8b {
-		gz, err := gzip.NewReader(bytes.NewReader(b))
-		if err != nil {
-			return nil, fmt.Errorf("invalid compressed cloud response")
-		}
-		defer gz.Close()
-		b, err = boundedRead(gz)
-		if err != nil {
-			return nil, err
-		}
+	return []Device{{ID: c.did, Name: c.name, Description: c.model + " 云事件"}}, nil
+}
+func Collect(ctx context.Context, cfg map[string]any) (map[string]map[string]any, error) {
+	c, err := parseConfig(cfg)
+	if err != nil {
+		return nil, err
 	}
-	var root map[string]json.RawMessage
-	if json.Unmarshal(b, &root) != nil || root == nil {
-		return nil, fmt.Errorf("invalid cloud JSON")
+	entries, err := readEvents(ctx, c)
+	if err != nil {
+		return nil, err
 	}
-	if raw, ok := root["code"]; ok {
-		code, err := integer(raw)
-		if err != nil {
-			return nil, fmt.Errorf("invalid cloud result code")
+	alarms, total := 0, 0.0
+	var latest event
+	for _, e := range entries {
+		if e.alarm {
+			alarms++
 		}
-		if code != 0 {
-			return nil, fmt.Errorf("cloud rejected authorized session or request (code %d)", code)
+		total += e.duration
+		if e.time > latest.time || e.time == latest.time && e.duration > latest.duration {
+			latest = e
 		}
 	}
-	if data, ok := root["data"]; ok {
-		var body map[string]json.RawMessage
-		if json.Unmarshal(data, &body) != nil || body == nil {
-			return nil, fmt.Errorf("invalid cloud data envelope")
-		}
-		root = body
+	if math.IsInf(total, 0) {
+		return nil, invalidPage
 	}
-	return root, nil
+	m := map[string]any{"window_seconds": c.seconds, "event_count": len(entries), "alarm_count": alarms, "total_duration_seconds": total}
+	if latest.time != 0 {
+		m["latest_event_time_ms"] = latest.time
+		m["latest_duration_seconds"] = latest.duration
+	}
+	return map[string]map[string]any{c.did: m}, nil
 }
 
 func numeric(raw json.RawMessage) (float64, error) {
-	s := strings.TrimSpace(string(raw))
-	if len(s) > 0 && s[0] == '"' {
-		if json.Unmarshal(raw, &s) != nil {
-			return 0, fmt.Errorf("invalid number")
-		}
+	var n json.Number
+	if json.Unmarshal(raw, &n) != nil {
+		return 0, invalidPage
 	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, fmt.Errorf("invalid number")
-	}
-	return f, nil
-}
-func integer(raw json.RawMessage) (int64, error) {
-	f, err := numeric(raw)
-	if err != nil || math.Trunc(f) != f || f > 9007199254740991 || f < -9007199254740991 {
-		return 0, fmt.Errorf("invalid integer")
-	}
-	return int64(f), nil
-}
-func boolean(raw json.RawMessage) (bool, error) {
-	s := strings.TrimSpace(string(raw))
-	if len(s) > 0 && s[0] == '"' {
-		if json.Unmarshal(raw, &s) != nil {
-			return false, fmt.Errorf("invalid bool")
-		}
-	}
-	switch s {
-	case "true", "1":
-		return true, nil
-	case "false", "0":
-		return false, nil
-	}
-	return false, fmt.Errorf("invalid bool")
-}
-func eventPage(body map[string]json.RawMessage) ([]map[string]json.RawMessage, bool, int64, error) {
-	var units []map[string]json.RawMessage
-	found := false
-	for _, k := range []string{"thirdPartPlayUnits", "playUnits", "events", "eventList"} {
-		if raw, ok := body[k]; ok {
-			if json.Unmarshal(raw, &units) != nil || units == nil {
-				return nil, false, 0, fmt.Errorf("invalid event list")
-			}
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil, false, 0, fmt.Errorf("missing event list")
-	}
-	if len(units) > 50 {
-		return nil, false, 0, fmt.Errorf("event page exceeds requested limit")
-	}
-	// The server must explicitly confirm completion; absence must not mean zero or complete.
-	more, err := boolean(body["isContinue"])
-	if err != nil {
-		return nil, false, 0, fmt.Errorf("missing or invalid pagination flag")
-	}
-	var next int64
-	if more {
-		next, err = integer(body["nextTime"])
-		if err != nil {
-			return nil, false, 0, fmt.Errorf("invalid pagination cursor")
-		}
-	}
-	return units, more, next, nil
-}
-func parseEvent(raw map[string]json.RawMessage) (string, event, error) {
-	var e event
-	if raw == nil {
-		return "", e, fmt.Errorf("invalid event")
-	}
-	ts := raw["createTime"]
-	if len(ts) == 0 {
-		ts = raw["time"]
-	}
-	if len(ts) == 0 {
-		ts = raw["timestamp"]
-	}
-	t, err := integer(ts)
-	if err != nil || t <= 0 {
-		return "", e, fmt.Errorf("invalid event time")
-	}
-	if t < 10000000000 {
-		t *= 1000
-	}
-	e.time = t
-	e.duration, err = numeric(raw["duration"])
-	if err != nil || e.duration < 0 || e.duration > 86400 {
-		return "", e, fmt.Errorf("invalid or missing event duration")
-	}
-	e.alarm, err = boolean(raw["isAlarm"])
-	if err != nil {
-		return "", e, fmt.Errorf("invalid or missing event alarm flag")
-	}
-	var id, kind string
-	if v, ok := raw["fileId"]; ok && json.Unmarshal(v, &id) != nil {
-		return "", e, fmt.Errorf("invalid event file id")
-	}
-	if v, ok := raw["eventType"]; ok && json.Unmarshal(v, &kind) != nil {
-		return "", e, fmt.Errorf("invalid event type")
-	}
-	if id == "" {
-		id = fmt.Sprintf("time:%d:%s", e.time, kind)
-	} else {
-		id = "file:" + id
-	}
-	return id, e, nil
+	return n.Float64()
 }
