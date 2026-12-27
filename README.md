@@ -84,9 +84,9 @@ TP_SIM_CASE_ENDPOINT=http://127.0.0.1:8080 GOMAXPROCS=2 go test -tags tpsim -run
 go build -o build/mijia-camera-cloud .
 ```
 
-生产构建不要添加 `tpsim`。沿用本仓库 Go SDK、Dockerfile 和 `device-connector.yaml`。启动至少需要 `CONNECTOR_SERVICE_IDENTIFIER`、`CONNECTOR_INSTANCE_ID`，完整平台接入按运行时设置 `THINGSPANEL_BACKEND_URL`、`TP_PLUGIN_RUNTIME_TOKEN`、`TP_MQTT_BROKER`。`plugin-catalog-entry.example.json` 中镜像 digest 是占位示例，需要总控构建真实镜像后填写，不代表已发布。
+生产构建不要添加 `tpsim`。沿用本仓库 Go SDK、Dockerfile 和 `device-connector.yaml`。启动至少需要 `CONNECTOR_SERVICE_IDENTIFIER`、`CONNECTOR_INSTANCE_ID`，完整平台接入按运行时设置 `THINGSPANEL_BACKEND_URL`、`TP_PLUGIN_RUNTIME_TOKEN`、`TP_MQTT_BROKER`。`plugin-catalog-entry.example.json` 中的镜像摘要仅作占位，安装时请使用资源中心提供的版本。
 
-本次未操作正式平台、真实小米云、真实设备或共享部署，未推送、发布镜像或修改账号。验收结果与剩余限制见 `RESULT.md`。
+已使用[模拟用例](live/case.json)验证云事件信息读取。真实小米账号与摄像头尚未实测，平台绑定后能否在设备详情中看到事件数据仍待验证。
 
 ## 许可证与归属
 
