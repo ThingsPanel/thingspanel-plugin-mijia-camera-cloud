@@ -1,0 +1,26 @@
+{
+  "config": {
+    "source_id": "lab-mijia-camera-cloud",
+    "did": "123456789",
+    "model": "chuangmi.camera.ipc019",
+    "name": "模拟云事件摄像头",
+    "user_id": "demo-user",
+    "c_user_id": "demo-cuser",
+    "device_id": "demo-device",
+    "user_agent": "authorized-session-test",
+    "service_token": "demo-token",
+    "ssecurity": "MDEyMzQ1Njc4OWFiY2RlZg==",
+    "lookback_seconds": 300,
+    "timeout_ms": 3000,
+    "sim_endpoint": "http://sim-mijia-camera-cloud:8080"
+  },
+  "remote_id": "123456789",
+  "expected": {
+    "event_count": 2,
+    "alarm_count": 1,
+    "total_duration_seconds": 18.5,
+    "latest_duration_seconds": 6.5,
+    "window_seconds": 300
+  },
+  "boundary": "仅本目录 Python3 标准库独立模拟器；演示凭据不是任何真实会话。模拟器监听 0.0.0.0:8080，网络别名 sim-mijia-camera-cloud；完整验证 GET 签名、Cookie 和两页事件，返回 RC4-drop1024 加密 gzip JSON。只在显式 tpsim 构建接受 sim_endpoint。未连接真实小米云、真实账号、摄像头或正式 ThingsPanel。"
+}

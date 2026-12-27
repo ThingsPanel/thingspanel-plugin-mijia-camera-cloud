@@ -1,0 +1,23 @@
+ThingsPanel 米家摄像头云端只读事件接入插件
+
+本插件的相机事件请求、会话 Cookie、签名和响应解码逻辑移植并修改自：
+  Feiyudevs/MiHomeHub
+  https://github.com/Feiyudevs/MiHomeHub
+  参考提交 a73bd5937b8a4578ea0eda41739b5fb4fdfba292
+  Services/CameraMedia/CameraCloudClient.cs
+  Services/MijiaCrypto.cs
+  Copyright (C) 2026 Feiyu
+  SPDX-License-Identifier: GPL-3.0-only
+
+上游 MijiaCrypto.cs 注释说明其协议逻辑移植自 mijia-api miutils.py；
+本次仅使用委托提供的本地上游文件，没有获取其他项目代码。
+
+2026-12-27 修改声明：ThingsPanel contributors 将上述相关逻辑移植为 Go，
+仅保留中国区普通摄像头云看家事件元数据读取，加入 ThingsPanel Schema /
+Discover / Collect、完整且有界的分页、严格响应验证、超时、凭据脱敏、
+固定生产 HTTPS 域名、tpsim 隔离端点与标准库独立模拟器及测试。
+本插件不包含录像、缩略图、媒体分片下载、播放、设备控制、登录或令牌续期。
+
+本仓库按 GPL-3.0-only 提供，完整许可证见 LICENSE。分发修改后的程序时，
+应保留许可证、归属与修改声明，并按 GPL 提供相应源码。
+此项目不是小米或米家官方产品，也不表示获得其认证。
