@@ -1,4 +1,6 @@
-# 米家摄像头云端只读接入 ThingsPanel
+# 米家摄像头云端接入 ThingsPanel
+
+[在 ThingsPanel 资源中心查看米家摄像头云端事件的接入说明](https://r.thingspanel.cn/marketplace/plugins/device/mijia-camera-cloud)
 
 读取**中国区普通米家摄像头的云看家事件元数据**。复用用户已合法授权的米家会话，不提供登录、验证码处理、会话续期或设备控制。首版一个接入点配置一台摄像头，型号需包含 `.camera.`，例如 `chuangmi.camera.ipc019`；示例型号仅说明配置格式，没有真实设备兼容性验收。
 
